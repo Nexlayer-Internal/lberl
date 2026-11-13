@@ -228,4 +228,61 @@ class TensorBatch {
   int64_t batch_size_ = 0;
 };
 
+// ---------------------------------------------------------------------------
+// Zero-copy row selections (added on branch lberl-bypass-mode).
+//
+// Copy audit of the eager TensorBatch ops (what the data really does):
+//   select / pop / rename / union_with / to-same-device : no data copy (tensor handles are shared)
+//   slice (step>=1) / chunk / split                      : VIEW (strided; since this branch, previously index_select)
+//   select_idxs / reorder / repeat / sample_level_repeat : MUST COPY when materialised (gather / replicate rows)
+//   concat                                               : MUST COPY (new contiguous storage)
+//   unfold_column_chunks                                 : reshape = view for the split keys; repeat_interleave copies others
+//   to(device)                                           : copies (cross-device)
+// RowIndexView / ConcatView below defer those copies: they compose int64 row-index lists (O(rows), not
+// O(rows * row_bytes)) and gather a single column only when get(key) is called.
+// ---------------------------------------------------------------------------
+class RowIndexView {
+ public:
+  explicit RowIndexView(TensorBatch base) : base_(std::move(base)) {}  // identity view
+
+  int64_t batch_size() const { return rows_.has_value() ? rows_->numel() : base_.batch_size(); }
+  bool is_identity() const { return !rows_.has_value(); }
+  // int64 indices into the base batch (materialised as arange for the identity view).
+  torch::Tensor rows() const;
+
+  RowIndexView select_idxs(const torch::Tensor& idxs) const;  // int64 index list or 1-D bool mask
+  RowIndexView slice(std::optional<int64_t> start, std::optional<int64_t> end,
+                     std::optional<int64_t> step = std::nullopt) const;  // identity base: strided VIEW, else index list
+  RowIndexView reorder(const torch::Tensor& indices) const;
+  RowIndexView repeat(int64_t repeat_times = 2, bool interleave = true) const;
+  RowIndexView sample_level_repeat(const std::vector<int64_t>& repeat_times) const;
+
+  // One column. Identity view: the base tensor itself (alias, no copy). Otherwise a gather (copy) of that column only.
+  torch::Tensor get(const std::string& key) const;
+  // Full eager TensorBatch with the same contents as the equivalent eager op chain.
+  TensorBatch materialize() const;
+  const TensorBatch& base() const { return base_; }
+
+ private:
+  RowIndexView(TensorBatch base, torch::Tensor rows) : base_(std::move(base)), rows_(std::move(rows)) {}
+  TensorBatch base_;
+  std::optional<torch::Tensor> rows_;  // int64 [n]; nullopt == identity
+};
+
+// Concatenation of batches without building the concatenated storage. get(key) must copy (torch::cat) unless there
+// is a single part; consumers that can iterate parts should use parts()/locate() and never pay the copy.
+class ConcatView {
+ public:
+  explicit ConcatView(std::vector<TensorBatch> parts);
+  int64_t batch_size() const { return total_; }
+  const std::vector<TensorBatch>& parts() const { return parts_; }
+  std::pair<size_t, int64_t> locate(int64_t row) const;  // (part index, row within part)
+  torch::Tensor get(const std::string& key) const;
+  TensorBatch materialize() const;
+
+ private:
+  std::vector<TensorBatch> parts_;
+  int64_t total_ = 0;
+};
+
 }  // namespace verl_data_proto

@@ -166,13 +166,14 @@ TensorBatch TensorBatch::select_idxs(const torch::Tensor& idxs) const {
 
 TensorBatch TensorBatch::slice(std::optional<int64_t> start, std::optional<int64_t> end,
                                 std::optional<int64_t> step) const {
-  std::vector<int64_t> idx = slice_row_indices(batch_size_, start, end, step);
-  torch::Tensor idx_tensor = torch::tensor(idx, torch::kLong);
+  NormalizedSlice ns = normalize_python_slice(batch_size_, start, end, step);
+  const int64_t n = ns.stop > ns.start ? (ns.stop - ns.start + ns.step - 1) / ns.step : 0;
 
   TensorBatch out;
-  out.batch_size_ = static_cast<int64_t>(idx.size());
+  out.batch_size_ = n;
   for (const auto& kv : tensors_) {
-    out.tensors_[kv.first] = kv.second.index_select(0, idx_tensor.to(kv.second.device()));
+    // strided VIEW (shares storage with *this), like TensorDict's own slicing; no index_select copy.
+    out.tensors_[kv.first] = kv.second.slice(/*dim=*/0, ns.start, ns.start + (n == 0 ? 0 : (n - 1) * ns.step + 1), ns.step);
   }
   return out;
 }
@@ -388,5 +389,79 @@ TensorBatch& TensorBatch::to(torch::Device device) {
   }
   return *this;
 }
+
+// ---------------------------------------------------------------------------
+// RowIndexView / ConcatView
+// ---------------------------------------------------------------------------
+torch::Tensor RowIndexView::rows() const {
+  return rows_.has_value() ? *rows_ : torch::arange(base_.batch_size(), torch::kLong);
+}
+
+RowIndexView RowIndexView::select_idxs(const torch::Tensor& idxs) const {
+  torch::Tensor sel = idxs.scalar_type() == torch::kBool ? idxs.nonzero().squeeze(-1) : idxs.to(torch::kLong);
+  torch::Tensor composed = rows_.has_value() ? rows_->index_select(0, sel.to(rows_->device())) : sel;
+  return RowIndexView(base_, composed);
+}
+
+RowIndexView RowIndexView::slice(std::optional<int64_t> start, std::optional<int64_t> end,
+                                  std::optional<int64_t> step) const {
+  if (!rows_.has_value()) return RowIndexView(base_.slice(start, end, step));  // pure view of the base
+  NormalizedSlice ns = normalize_python_slice(rows_->numel(), start, end, step);
+  const int64_t n = ns.stop > ns.start ? (ns.stop - ns.start + ns.step - 1) / ns.step : 0;
+  return RowIndexView(base_, rows_->slice(0, ns.start, ns.start + (n == 0 ? 0 : (n - 1) * ns.step + 1), ns.step));
+}
+
+RowIndexView RowIndexView::reorder(const torch::Tensor& indices) const { return select_idxs(indices); }
+
+RowIndexView RowIndexView::repeat(int64_t repeat_times, bool interleave) const {
+  TORCH_CHECK(repeat_times > 0, "repeat: repeat_times must be positive, got ", repeat_times);
+  torch::Tensor r = rows();
+  torch::Tensor out = interleave ? r.repeat_interleave(repeat_times, 0) : r.unsqueeze(0).expand({repeat_times, r.numel()}).reshape({-1});
+  return RowIndexView(base_, out);
+}
+
+RowIndexView RowIndexView::sample_level_repeat(const std::vector<int64_t>& repeat_times) const {
+  TORCH_CHECK(static_cast<int64_t>(repeat_times.size()) == batch_size(),
+              "sample_level_repeat: repeat_times must have one entry per row, got ", repeat_times.size(),
+              " for batch_size ", batch_size());
+  return RowIndexView(base_, rows().repeat_interleave(torch::tensor(repeat_times, torch::kLong), 0));
+}
+
+torch::Tensor RowIndexView::get(const std::string& key) const {
+  const torch::Tensor& t = base_.at(key);
+  if (!rows_.has_value()) return t;
+  return t.index_select(0, rows_->to(t.device()));
+}
+
+TensorBatch RowIndexView::materialize() const {
+  if (!rows_.has_value()) return base_;
+  std::unordered_map<std::string, torch::Tensor> m;
+  for (const auto& kv : base_.tensors()) m[kv.first] = get(kv.first);
+  return TensorBatch::from_dict(std::move(m), batch_size());
+}
+
+ConcatView::ConcatView(std::vector<TensorBatch> parts) : parts_(std::move(parts)) {
+  TORCH_CHECK(!parts_.empty(), "ConcatView: need at least one part");
+  for (const auto& p : parts_) total_ += p.batch_size();
+}
+
+std::pair<size_t, int64_t> ConcatView::locate(int64_t row) const {
+  TORCH_CHECK(row >= 0 && row < total_, "ConcatView::locate: row out of range");
+  for (size_t i = 0; i < parts_.size(); ++i) {
+    if (row < parts_[i].batch_size()) return {i, row};
+    row -= parts_[i].batch_size();
+  }
+  TORCH_CHECK(false, "unreachable");
+  return {0, 0};
+}
+
+torch::Tensor ConcatView::get(const std::string& key) const {
+  if (parts_.size() == 1) return parts_[0].at(key);  // alias, no copy
+  std::vector<torch::Tensor> pieces;
+  for (const auto& p : parts_) pieces.push_back(p.at(key));
+  return torch::cat(pieces, 0);  // copy (unavoidable for one contiguous tensor)
+}
+
+TensorBatch ConcatView::materialize() const { return TensorBatch::concat(parts_); }
 
 }  // namespace verl_data_proto
