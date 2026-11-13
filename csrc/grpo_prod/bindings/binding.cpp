@@ -7,6 +7,7 @@
 
 #include "verl_core_algos/core_algos.h"
 #include "verl_data_proto/tensor_batch.h"
+#include "verl_grpo_prod/advantage.h"
 #include "verl_grpo_prod/bypass_mode.h"
 #include "verl_rollout_corr/rollout_corr_helper.h"
 
@@ -125,6 +126,92 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("batch_num_tokens") = py::none(), py::arg("global_batch_size") = py::none(),
       py::arg("loss_scale_factor") = py::none(), py::arg("loss_type") = "ppo_clip",
       py::arg("rollout_is") = py::none(), py::arg("rollout_is_threshold") = 2.0,
+      py::arg("rollout_is_batch_normalize") = false, py::arg("rollout_rs") = py::none(),
+      py::arg("rollout_rs_threshold") = py::none());
+
+  // ---- advantage path ----
+  m.def(
+      "compute_grpo_outcome_advantage_uid",
+      [](const torch::Tensor& rewards, const torch::Tensor& mask, const std::vector<std::string>& uid, double eps,
+         bool norm) {
+        auto r = gp::compute_grpo_outcome_advantage_uid(rewards, mask, uid, eps, norm);
+        return std::make_tuple(r.first, r.second);
+      },
+      py::arg("token_level_rewards"), py::arg("response_mask"), py::arg("uid"), py::arg("epsilon") = 1e-6,
+      py::arg("norm_adv_by_std_in_grpo") = true);
+  m.def(
+      "compute_advantage_for_multi_trajectories",
+      [](const torch::Tensor& rewards, const torch::Tensor& mask, const std::vector<std::string>& uid,
+         const std::vector<std::string>& keys, bool norm, std::optional<torch::Tensor> process_adv) {
+        auto r = gp::compute_advantage_for_multi_trajectories(rewards, mask, uid, keys, norm, 1e-6, process_adv);
+        return std::make_tuple(r.advantages, r.returns);
+      },
+      py::arg("token_level_rewards"), py::arg("response_mask"), py::arg("uid"), py::arg("batch_keys"),
+      py::arg("norm_adv_by_std_in_grpo") = true, py::arg("process_advantages") = py::none());
+  m.def("process_reward_metrics", &gp::process_reward_metrics, py::arg("process_advantages"),
+        py::arg("response_mask"));
+
+  py::class_<gp::CurriculumState>(m, "CurriculumState")
+      .def(py::init<>())
+      .def_readwrite("success_ema", &gp::CurriculumState::success_ema)
+      .def_readwrite("observations", &gp::CurriculumState::observations);
+  py::class_<gp::CurriculumConfig>(m, "CurriculumConfig")
+      .def(py::init<>())
+      .def_readwrite("ema_decay", &gp::CurriculumConfig::ema_decay)
+      .def_readwrite("min_observations", &gp::CurriculumConfig::min_observations)
+      .def_readwrite("lower_success_rate", &gp::CurriculumConfig::lower_success_rate)
+      .def_readwrite("upper_success_rate", &gp::CurriculumConfig::upper_success_rate)
+      .def_readwrite("inactive_weight", &gp::CurriculumConfig::inactive_weight);
+  m.def(
+      "apply_curriculum_advantage_weights",
+      [](torch::Tensor advantages, torch::Tensor returns, const std::vector<std::string>& keys,
+         const std::vector<std::string>& task_ids, const std::vector<double>& sw, const std::vector<double>& base,
+         const gp::CurriculumConfig& cfg, gp::CurriculumState& state) {
+        auto met = gp::apply_curriculum_advantage_weights(advantages, returns, keys, task_ids, sw, base, cfg, state);
+        return std::make_tuple(advantages, returns, met);
+      },
+      py::arg("advantages"), py::arg("returns"), py::arg("batch_keys"), py::arg("task_ids"),
+      py::arg("static_weights"), py::arg("base_reward_scores"), py::arg("config"), py::arg("state"));
+  m.def(
+      "compute_advantage_stage",
+      [](const torch::Tensor& rm_scores, const torch::Tensor& mask, const std::vector<std::string>& uid,
+         const std::vector<std::string>& keys, std::optional<torch::Tensor> process_adv, bool norm,
+         std::optional<gp::CurriculumConfig> cur, const std::vector<std::string>& task_ids,
+         const std::vector<double>& sw, const std::vector<double>& base, gp::CurriculumState& state) {
+        gp::AdvantageStageInputs in;
+        in.rm_scores = rm_scores; in.response_mask = mask; in.uid = uid; in.batch_keys = keys;
+        in.process_advantages = process_adv; in.norm_adv_by_std_in_grpo = norm; in.curriculum = cur;
+        in.curriculum_task_ids = task_ids; in.curriculum_static_weights = sw; in.curriculum_base_reward_scores = base;
+        auto r = gp::compute_advantage_stage(in, state);
+        return std::make_tuple(r.advantages, r.returns, r.metrics);
+      },
+      py::arg("rm_scores"), py::arg("response_mask"), py::arg("uid"), py::arg("batch_keys"),
+      py::arg("process_advantages") = py::none(), py::arg("norm_adv_by_std_in_grpo") = true,
+      py::arg("curriculum") = py::none(), py::arg("curriculum_task_ids") = std::vector<std::string>{},
+      py::arg("curriculum_static_weights") = std::vector<double>{},
+      py::arg("curriculum_base_reward_scores") = std::vector<double>{}, py::arg("state"));
+
+  // ---- batch-level bypass helpers (dict[str, Tensor] <-> TensorBatch) ----
+  m.def(
+      "apply_bypass_mode",
+      [](std::unordered_map<std::string, torch::Tensor> tensors) {
+        auto b = verl_data_proto::TensorBatch::from_dict(tensors);
+        auto setup = gp::apply_bypass_mode(b, gp::RolloutCorrectionConfig{});
+        return std::make_tuple(b.tensors(), setup.loss_mode);
+      },
+      py::arg("batch"));
+  m.def(
+      "compute_rollout_correction_and_add_to_batch",
+      [](std::unordered_map<std::string, torch::Tensor> tensors, std::optional<std::string> rollout_is,
+         py::object rollout_is_threshold, bool bn, std::optional<std::string> rollout_rs, py::object rs_threshold) {
+        auto b = verl_data_proto::TensorBatch::from_dict(tensors);
+        gp::RolloutCorrectionConfig c;
+        c.rollout_is = rollout_is; c.rollout_is_threshold = to_opt_spec(rollout_is_threshold);
+        c.rollout_is_batch_normalize = bn; c.rollout_rs = rollout_rs; c.rollout_rs_threshold = to_opt_spec(rs_threshold);
+        auto met = gp::compute_rollout_correction_and_add_to_batch(b, c);
+        return std::make_tuple(b.tensors(), met);
+      },
+      py::arg("batch"), py::arg("rollout_is") = py::none(), py::arg("rollout_is_threshold") = 2.0,
       py::arg("rollout_is_batch_normalize") = false, py::arg("rollout_rs") = py::none(),
       py::arg("rollout_rs_threshold") = py::none());
 }

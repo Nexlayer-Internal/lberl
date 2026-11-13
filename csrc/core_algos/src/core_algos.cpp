@@ -64,53 +64,32 @@ GrpoAdvantageResult compute_grpo_outcome_advantage(const torch::Tensor& token_le
     id2rows[index[i]].push_back(i);
   }
 
-  std::unordered_map<int64_t, double> id2mean;
-  std::unordered_map<int64_t, double> id2std;
-
-  // Tensor::accessor<T,N>() assumes host-dereferenceable memory; it is
-  // CPU-only and will segfault (silently corrupt, in the absence of a
-  // debugger) if `scores` lives on a CUDA device. The per-group mean/std
-  // loop below is inherently host-side bookkeeping (mirroring Python's
-  // defaultdict loop) regardless of where the caller's tensors live, so do
-  // it on an explicit CPU copy and move the result back to the original
-  // device before using it in any further tensor ops.
+  // Per-group mean / unbiased std computed with the SAME torch ops Python uses
+  // (torch.mean / torch.std over the stacked group scores, in the score dtype),
+  // so results are bit-identical, including the near-zero-std (ties) case where
+  // float32 mean rounding makes (score - mean) tiny but nonzero.
   const torch::Device orig_device = scores.device();
   torch::Tensor scores_cpu = scores.cpu().contiguous();
-  auto scores_acc = scores_cpu.accessor<float, 1>();
-
+  torch::Tensor mean_vec = torch::zeros_like(scores_cpu);
+  torch::Tensor std_vec = torch::ones_like(scores_cpu);
   for (const auto& kv : id2rows) {
-    const int64_t group_id = kv.first;
     const std::vector<int64_t>& rows = kv.second;
     const int64_t n = static_cast<int64_t>(rows.size());
     if (n == 1) {
-      id2mean[group_id] = 0.0;
-      id2std[group_id] = 1.0;
-    } else if (n > 1) {
-      double sum = 0.0;
-      for (int64_t r : rows) sum += static_cast<double>(scores_acc[r]);
-      double mean = sum / static_cast<double>(n);
-      double sq = 0.0;
-      for (int64_t r : rows) {
-        double d = static_cast<double>(scores_acc[r]) - mean;
-        sq += d * d;
-      }
-      // torch.std default is unbiased (N-1 denominator) — match exactly.
-      double variance = sq / static_cast<double>(n - 1);
-      id2mean[group_id] = mean;
-      id2std[group_id] = std::sqrt(variance);
-    } else {
-      throw std::runtime_error("no score in prompt index: " + std::to_string(group_id));
+      continue;  // mean 0, std 1 (already the initial values)
     }
+    if (n < 1) {
+      throw std::runtime_error("no score in prompt index: " + std::to_string(kv.first));
+    }
+    torch::Tensor idx = torch::tensor(rows, torch::kLong);
+    torch::Tensor group = scores_cpu.index_select(0, idx);
+    mean_vec.index_copy_(0, idx, group.mean().expand({n}));
+    std_vec.index_copy_(0, idx, group.std().expand({n}));
   }
-
-  for (int64_t i = 0; i < bsz; ++i) {
-    const int64_t group_id = index[i];
-    if (norm_adv_by_std_in_grpo) {
-      scores_acc[i] = static_cast<float>((static_cast<double>(scores_acc[i]) - id2mean[group_id]) /
-                                          (id2std[group_id] + epsilon));
-    } else {
-      scores_acc[i] = static_cast<float>(static_cast<double>(scores_acc[i]) - id2mean[group_id]);
-    }
+  if (norm_adv_by_std_in_grpo) {
+    scores_cpu = (scores_cpu - mean_vec) / (std_vec + epsilon);
+  } else {
+    scores_cpu = scores_cpu - mean_vec;
   }
 
   scores = scores_cpu.to(orig_device);
