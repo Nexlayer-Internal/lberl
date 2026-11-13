@@ -209,6 +209,61 @@ static void rollout_corr(const std::string& tag, const Batch& b) {
   }
 }
 
+static void advantages(const std::string& tag, const Batch& b, bool curriculum) {
+  torch::Tensor cu = pk::cu_from_lens(b.lens);
+  auto P = [&](const torch::Tensor& t) { return pk::pack(t, b.lens); };
+  const int64_t B = b.B, L = b.L;
+  const int64_t n_prompts = std::max<int64_t>(2, B / 4);
+  std::vector<std::string> uid(B), keys(B), tasks(B);
+  std::vector<double> sw(B), base(B);
+  for (int64_t r = 0; r < B; ++r) {
+    const int64_t p = torch::randint(0, n_prompts, {1}).item<int64_t>();
+    const int64_t sess = torch::randint(0, 3, {1}).item<int64_t>();
+    const int64_t idx = torch::randint(0, 3, {1}).item<int64_t>();  // duplicates allowed: first-wins tie rule
+    uid[r] = "p" + std::to_string(p) + "_x";
+    keys[r] = uid[r] + "_" + std::to_string(sess) + "_" + std::to_string(idx);
+    tasks[r] = "task" + std::to_string(p % 5);
+    sw[r] = (r % 3 == 0) ? 0.5 : (r % 3 == 1 ? 1.0 : 2.0);
+    base[r] = ((p % 5) % 3 == 0) ? 1.0 : (((p % 5) % 3 == 1) ? 0.0 : static_cast<double>(r % 2));
+  }
+  // rewards: one value at each row's last stream position (even if that token is masked / row fully masked)
+  torch::Tensor rew = torch::zeros({B, L});
+  for (int64_t r = 0; r < B; ++r) {
+    const int64_t n = b.lens[r].item<int64_t>();
+    if (n > 0) rew[r][n - 1] = (r % 2) ? torch::randn({1}).item<float>() : static_cast<float>(r % 3 == 0);
+  }
+  torch::Tensor pa = torch::randn({B, L}) * 0.1 * (torch::rand({B, L}) > 0.9).to(torch::kFloat) * b.mask;
+  const int steps = curriculum ? 3 : 1;
+  CurriculumState st_pad, st_pk;
+  for (int step = 0; step < steps; ++step) {
+    for (int64_t r = 0; r < B; ++r) base[r] = (step % 2) ? 1.0 - base[r] * 0 : base[r];  // keep stable
+    AdvantageStageInputs in_pad, in_pk;
+    in_pad.rm_scores = rew; in_pad.response_mask = b.mask; in_pad.uid = uid; in_pad.batch_keys = keys; in_pad.process_advantages = pa;
+    in_pk.rm_scores = P(rew); in_pk.response_mask = P(b.mask); in_pk.uid = uid; in_pk.batch_keys = keys; in_pk.process_advantages = P(pa);
+    in_pk.cu_seqlens = cu;
+    if (curriculum) {
+      for (AdvantageStageInputs* in : {&in_pad, &in_pk}) {
+        in->curriculum = CurriculumConfig{}; in->curriculum_task_ids = tasks;
+        in->curriculum_static_weights = sw; in->curriculum_base_reward_scores = base;
+      }
+    }
+    AdvantageStageResult a = compute_advantage_stage(in_pad, st_pad);
+    AdvantageStageResult c = compute_advantage_stage(in_pk, st_pk);
+    std::string t = tag + (curriculum ? " curriculum" : "") + " step " + std::to_string(step);
+    cmp(t + " advantages", c.advantages, P(a.advantages));
+    cmp(t + " returns", c.returns, P(a.returns));
+    bool same_state = st_pad.observations == st_pk.observations && st_pad.success_ema == st_pk.success_ema;
+    cmp_metrics(t + " metrics", c.metrics, a.metrics);
+    tu::report(t + " curriculum state identical", same_state);
+  }
+  // no-process variant
+  AdvantageStageInputs i1, i2; CurriculumState s1, s2;
+  i1.rm_scores = rew; i1.response_mask = b.mask; i1.uid = uid; i1.batch_keys = keys;
+  i2.rm_scores = P(rew); i2.response_mask = P(b.mask); i2.uid = uid; i2.batch_keys = keys; i2.cu_seqlens = cu;
+  i1.norm_adv_by_std_in_grpo = i2.norm_adv_by_std_in_grpo = false;
+  cmp(tag + " advantages (norm_by_std=false, no process)", compute_advantage_stage(i2, s2).advantages, P(compute_advantage_stage(i1, s1).advantages));
+}
+
 int main(int, char**) {
   torch::manual_seed(11);
   losses("[loss] b=8 L=64 zero-rows+interior-zeros", make_batch(8, 64, true, true), true);
@@ -218,6 +273,10 @@ int main(int, char**) {
   rollout_corr("[rollout] b=8 L=64 zero-rows+interior-zeros", make_batch(8, 64, true, true));
   rollout_corr("[rollout] b=32 L=300 plain", make_batch(32, 300, false, false));
   rollout_corr("[rollout] b=256 L=2048 zero-rows+interior-zeros", make_batch(256, 2048, true, true));
+  advantages("[adv] b=8 L=64 zero-rows+interior-zeros", make_batch(8, 64, true, true), false);
+  advantages("[adv] b=32 L=300", make_batch(32, 300, false, false), true);
+  advantages("[adv] b=256 L=2048 zero-rows+interior-zeros", make_batch(256, 2048, true, true), true);
+  advantages("[adv] b=256 L=49152 zero-rows", make_batch(256, 49152, true, false), false);
   std::printf("\n%d passed, %d failed\n", tu::g_pass, tu::g_fail);
   return tu::g_fail ? 1 : 0;
 }

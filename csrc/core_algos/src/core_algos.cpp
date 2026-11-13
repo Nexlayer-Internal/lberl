@@ -45,42 +45,29 @@ torch::Tensor masked_mean(const torch::Tensor& values, const torch::Tensor& mask
   return s / (denom + 1e-8);
 }
 
-GrpoAdvantageResult compute_grpo_outcome_advantage(const torch::Tensor& token_level_rewards,
-                                                    const torch::Tensor& response_mask,
-                                                    const std::vector<int64_t>& index, double epsilon,
-                                                    bool norm_adv_by_std_in_grpo) {
+torch::Tensor grpo_normalize_scores(const torch::Tensor& scores_in, const std::vector<int64_t>& index,
+                                    double epsilon, bool norm_adv_by_std_in_grpo) {
   torch::NoGradGuard no_grad;
-
-  // scores = token_level_rewards.sum(dim=-1)
-  torch::Tensor scores = token_level_rewards.sum(/*dim=*/-1).clone();
-  int64_t bsz = scores.size(0);
+  const int64_t bsz = scores_in.size(0);
   TORCH_CHECK(static_cast<int64_t>(index.size()) == bsz,
               "index must have one entry per sample (bsz=", bsz, ", index.size()=", index.size(), ")");
 
   // Group samples by index, exactly mirroring the Python defaultdict(list) loop.
   std::unordered_map<int64_t, std::vector<int64_t>> id2rows;
   id2rows.reserve(bsz);
-  for (int64_t i = 0; i < bsz; ++i) {
-    id2rows[index[i]].push_back(i);
-  }
+  for (int64_t i = 0; i < bsz; ++i) id2rows[index[i]].push_back(i);
 
-  // Per-group mean / unbiased std computed with the SAME torch ops Python uses
-  // (torch.mean / torch.std over the stacked group scores, in the score dtype),
-  // so results are bit-identical, including the near-zero-std (ties) case where
-  // float32 mean rounding makes (score - mean) tiny but nonzero.
-  const torch::Device orig_device = scores.device();
-  torch::Tensor scores_cpu = scores.cpu().contiguous();
+  // Per-group mean / unbiased std computed with the SAME torch ops Python uses (torch.mean / torch.std over the
+  // stacked group scores, in the score dtype), so results are bit-identical, including the near-zero-std (ties)
+  // case where float32 mean rounding makes (score - mean) tiny but nonzero.
+  const torch::Device orig_device = scores_in.device();
+  torch::Tensor scores_cpu = scores_in.cpu().contiguous();
   torch::Tensor mean_vec = torch::zeros_like(scores_cpu);
   torch::Tensor std_vec = torch::ones_like(scores_cpu);
   for (const auto& kv : id2rows) {
     const std::vector<int64_t>& rows = kv.second;
     const int64_t n = static_cast<int64_t>(rows.size());
-    if (n == 1) {
-      continue;  // mean 0, std 1 (already the initial values)
-    }
-    if (n < 1) {
-      throw std::runtime_error("no score in prompt index: " + std::to_string(kv.first));
-    }
+    if (n == 1) continue;  // mean 0, std 1 (already the initial values)
     torch::Tensor idx = torch::tensor(rows, torch::kLong);
     torch::Tensor group = scores_cpu.index_select(0, idx);
     mean_vec.index_copy_(0, idx, group.mean().expand({n}));
@@ -91,8 +78,17 @@ GrpoAdvantageResult compute_grpo_outcome_advantage(const torch::Tensor& token_le
   } else {
     scores_cpu = scores_cpu - mean_vec;
   }
+  return scores_cpu.to(orig_device);
+}
 
-  scores = scores_cpu.to(orig_device);
+GrpoAdvantageResult compute_grpo_outcome_advantage(const torch::Tensor& token_level_rewards,
+                                                    const torch::Tensor& response_mask,
+                                                    const std::vector<int64_t>& index, double epsilon,
+                                                    bool norm_adv_by_std_in_grpo) {
+  torch::NoGradGuard no_grad;
+  // scores = token_level_rewards.sum(dim=-1)
+  torch::Tensor scores = token_level_rewards.sum(/*dim=*/-1).clone();
+  scores = grpo_normalize_scores(scores, index, epsilon, norm_adv_by_std_in_grpo);
   torch::Tensor advantages = scores.unsqueeze(-1) * response_mask;
   return {advantages, advantages};
 }

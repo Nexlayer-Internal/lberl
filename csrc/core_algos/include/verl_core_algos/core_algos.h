@@ -82,6 +82,12 @@ struct GrpoAdvantageResult {
 // the size-1 special case (mean=0, std=1, so no NaN from zero-variance /
 // zero-size normalization) and `torch.std`'s unbiased (N-1 denominator)
 // estimator for groups of size >= 2.
+// The group-normalisation core of compute_grpo_outcome_advantage on per-sample scalar scores [N]
+// (shared by the padded and packed layouts): (score - group mean) / (group std + eps), singleton groups
+// get mean 0 / std 1. Uses torch mean/std in the score dtype so it is bit-identical to Python.
+torch::Tensor grpo_normalize_scores(const torch::Tensor& scores, const std::vector<int64_t>& index,
+                                    double epsilon = 1e-6, bool norm_adv_by_std_in_grpo = true);
+
 GrpoAdvantageResult compute_grpo_outcome_advantage(const torch::Tensor& token_level_rewards,
                                                     const torch::Tensor& response_mask,
                                                     const std::vector<int64_t>& index,

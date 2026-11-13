@@ -59,7 +59,10 @@ struct MultiTrajAdvantageResult {
 MultiTrajAdvantageResult compute_advantage_for_multi_trajectories(
     const torch::Tensor& token_level_rewards, const torch::Tensor& response_mask, const std::vector<std::string>& uid,
     const std::vector<std::string>& batch_keys, bool norm_adv_by_std_in_grpo = true, double epsilon = 1e-6,
-    const std::optional<torch::Tensor>& process_advantages = std::nullopt);
+    const std::optional<torch::Tensor>& process_advantages = std::nullopt,
+    // Packed layout: token_level_rewards / response_mask / process_advantages are flat [T] streams delimited by
+    // cu_seqlens [B+1]; the returned advantages/returns are [T] too. Same numbers as the padded path.
+    const std::optional<torch::Tensor>& cu_seqlens = std::nullopt);
 
 // _add_process_advantages: adv += process_adv * response_mask (also for returns).
 void add_process_advantages(torch::Tensor& advantages, torch::Tensor& returns,
@@ -89,7 +92,8 @@ struct CurriculumState {
 std::unordered_map<std::string, double> apply_curriculum_advantage_weights(
     torch::Tensor& advantages, torch::Tensor& returns, const std::vector<std::string>& batch_keys,
     const std::vector<std::string>& task_ids, const std::vector<double>& static_weights,
-    const std::vector<double>& base_reward_scores, const CurriculumConfig& config, CurriculumState& state);
+    const std::vector<double>& base_reward_scores, const CurriculumConfig& config, CurriculumState& state,
+    const std::optional<torch::Tensor>& cu_seqlens = std::nullopt);  // packed: advantages/returns are [T]
 
 // The advantage stage of PPOTrainer._compute_advantage after the TransferQueue fetch
 // (use_kl_in_reward=False path): token_level_rewards == rm_scores -> multi-trajectory GRPO ->
@@ -106,6 +110,7 @@ struct AdvantageStageInputs {
   std::vector<std::string> curriculum_task_ids;
   std::vector<double> curriculum_static_weights;
   std::vector<double> curriculum_base_reward_scores;
+  std::optional<torch::Tensor> cu_seqlens;  // packed layout (see compute_advantage_for_multi_trajectories)
 };
 struct AdvantageStageResult {
   torch::Tensor advantages;
