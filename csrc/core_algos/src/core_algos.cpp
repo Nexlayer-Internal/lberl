@@ -220,6 +220,20 @@ PolicyLossResult compute_policy_loss_vanilla(const torch::Tensor& old_log_prob, 
   return result;
 }
 
+ReinforceLossResult compute_policy_loss_reinforce(const torch::Tensor& rollout_log_prob,
+                                                   const torch::Tensor& log_prob,
+                                                   const torch::Tensor& advantages,
+                                                   const torch::Tensor& response_mask, LossAggMode loss_agg_mode,
+                                                   const AggLossOptions& agg_opts,
+                                                   const std::optional<torch::Tensor>& rollout_is_weights) {
+  torch::Tensor pg_losses = rollout_is_weights.has_value() ? -advantages * log_prob * (*rollout_is_weights)
+                                                           : -advantages * log_prob;
+  torch::Tensor pg_loss = agg_loss(pg_losses, response_mask, loss_agg_mode, agg_opts);
+  torch::Tensor negative_approx_kl = log_prob - rollout_log_prob;
+  torch::Tensor kl_divergence = masked_mean(-negative_approx_kl, response_mask);
+  return {pg_loss, kl_divergence.detach().item<double>()};
+}
+
 torch::Tensor kl_penalty_forward(const torch::Tensor& logprob, const torch::Tensor& ref_logprob,
                                   const std::string& kl_penalty_kind) {
   if (kl_penalty_kind == "kl" || kl_penalty_kind == "k1") {

@@ -515,8 +515,11 @@ std::unordered_map<std::string, double> compute_is_metrics(const torch::Tensor& 
   torch::Tensor weights_for_ess = rollout_is_weights.clamp(0.0, rollout_is_threshold);
   torch::Tensor mean_for_ess = verl_core_algos::masked_mean(weights_for_ess, response_mask);
   torch::Tensor is_weights_normalized = weights_for_ess / (mean_for_ess + 1e-8);
-  metrics["rollout_is_eff_sample_size"] =
-      1.0 / verl_core_algos::masked_mean(is_weights_normalized.square(), response_mask).item<double>();
+  const double ess_denominator =
+      verl_core_algos::masked_mean(is_weights_normalized.square(), response_mask).item<double>();
+  // Python's `1.0 / float` raises ZeroDivisionError when every weight is zero.
+  if (ess_denominator == 0.0) throw std::domain_error("float division by zero");
+  metrics["rollout_is_eff_sample_size"] = 1.0 / ess_denominator;
 
   if (rollout_is_weights.dim() > 1) {
     torch::Tensor seq_mean_weights = masked_mean_dim(rollout_is_weights, response_mask);

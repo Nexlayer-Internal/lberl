@@ -145,6 +145,22 @@ PolicyLossResult compute_policy_loss_vanilla(const torch::Tensor& old_log_prob,
 
 // Per-token KL estimate for one of: "kl"/"k1", "abs", "mse"/"k2", "low_var_kl"/"k3".
 // ("full" and anything else raise, matching the Python `NotImplementedError`.)
+// compute_policy_loss_reinforce (core_algos.py L2330): -A * log_prob (* IS weights),
+// aggregated with agg_loss. Metrics: actor/ppo_kl only.
+struct ReinforceLossResult {
+  torch::Tensor pg_loss;  // scalar, differentiable w.r.t. log_prob
+  double ppo_kl;
+};
+
+ReinforceLossResult compute_policy_loss_reinforce(const torch::Tensor& rollout_log_prob,
+                                                   const torch::Tensor& log_prob,
+                                                   const torch::Tensor& advantages,
+                                                   const torch::Tensor& response_mask,
+                                                   LossAggMode loss_agg_mode, const AggLossOptions& agg_opts = {},
+                                                   const std::optional<torch::Tensor>& rollout_is_weights =
+                                                       std::nullopt);
+
+
 torch::Tensor kl_penalty_forward(const torch::Tensor& logprob, const torch::Tensor& ref_logprob,
                                   const std::string& kl_penalty_kind);
 
