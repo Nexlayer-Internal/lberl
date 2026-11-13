@@ -8,6 +8,7 @@
 #include "verl_core_algos/core_algos.h"
 #include "verl_data_proto/tensor_batch.h"
 #include "verl_grpo_prod/advantage.h"
+#include "verl_grpo_prod/analytic_grad.h"
 #include "verl_grpo_prod/bypass_mode.h"
 #include "verl_rollout_corr/rollout_corr_helper.h"
 
@@ -214,4 +215,58 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("batch"), py::arg("rollout_is") = py::none(), py::arg("rollout_is_threshold") = 2.0,
       py::arg("rollout_is_batch_normalize") = false, py::arg("rollout_rs") = py::none(),
       py::arg("rollout_rs_threshold") = py::none());
+
+  // ---- analytic gradients ----
+  m.def(
+      "policy_loss_vanilla_grad",
+      [](const torch::Tensor& old_lp, const torch::Tensor& lp, const torch::Tensor& adv, const torch::Tensor& mask,
+         const std::string& agg_mode, double clip_ratio, std::optional<double> lo, std::optional<double> hi,
+         double clip_c, int64_t dp_size, std::optional<double> bnt, std::optional<double> gbs,
+         std::optional<double> lsf, std::optional<torch::Tensor> is_w) {
+        return gp::policy_loss_vanilla_grad(old_lp, lp, adv, mask,
+                                            make_cfg(clip_ratio, lo, hi, clip_c, agg_mode, dp_size, bnt, gbs, lsf), is_w);
+      },
+      py::arg("old_log_prob"), py::arg("log_prob"), py::arg("advantages"), py::arg("response_mask"),
+      py::arg("loss_agg_mode") = "token-mean", py::arg("clip_ratio") = 0.2, py::arg("clip_ratio_low") = py::none(),
+      py::arg("clip_ratio_high") = py::none(), py::arg("clip_ratio_c") = 3.0, py::arg("dp_size") = 1,
+      py::arg("batch_num_tokens") = py::none(), py::arg("global_batch_size") = py::none(),
+      py::arg("loss_scale_factor") = py::none(), py::arg("rollout_is_weights") = py::none());
+  m.def(
+      "policy_loss_reinforce_grad",
+      [](const torch::Tensor& adv, const torch::Tensor& mask, const std::string& agg_mode, int64_t dp_size,
+         std::optional<double> bnt, std::optional<double> gbs, std::optional<double> lsf,
+         std::optional<torch::Tensor> is_w) {
+        ca::AggLossOptions o;
+        o.dp_size = dp_size; o.batch_num_tokens = bnt; o.global_batch_size = gbs; o.loss_scale_factor = lsf;
+        return gp::policy_loss_reinforce_grad(adv, mask, ca::parse_loss_agg_mode(agg_mode), o, is_w);
+      },
+      py::arg("advantages"), py::arg("response_mask"), py::arg("loss_agg_mode") = "token-mean",
+      py::arg("dp_size") = 1, py::arg("batch_num_tokens") = py::none(), py::arg("global_batch_size") = py::none(),
+      py::arg("loss_scale_factor") = py::none(), py::arg("rollout_is_weights") = py::none());
+  m.def(
+      "policy_loss_bypass_mode_grad",
+      [](const torch::Tensor& old_lp, const torch::Tensor& lp, const torch::Tensor& adv, const torch::Tensor& mask,
+         const std::string& agg_mode, double clip_ratio, std::optional<double> lo, std::optional<double> hi,
+         double clip_c, const std::string& loss_type, std::optional<std::string> rollout_is,
+         py::object rollout_is_threshold, bool bn, std::optional<std::string> rollout_rs, py::object rs_threshold) {
+        gp::RolloutCorrectionConfig rcfg;
+        rcfg.loss_type = loss_type; rcfg.rollout_is = rollout_is; rcfg.rollout_is_threshold = to_opt_spec(rollout_is_threshold);
+        rcfg.rollout_is_batch_normalize = bn; rcfg.rollout_rs = rollout_rs; rcfg.rollout_rs_threshold = to_opt_spec(rs_threshold);
+        return gp::policy_loss_bypass_mode_grad(old_lp, lp, adv, mask,
+                                                make_cfg(clip_ratio, lo, hi, clip_c, agg_mode, 1, std::nullopt, std::nullopt, std::nullopt), rcfg);
+      },
+      py::arg("old_log_prob"), py::arg("log_prob"), py::arg("advantages"), py::arg("response_mask"),
+      py::arg("loss_agg_mode") = "token-mean", py::arg("clip_ratio") = 0.2, py::arg("clip_ratio_low") = py::none(),
+      py::arg("clip_ratio_high") = py::none(), py::arg("clip_ratio_c") = 3.0, py::arg("loss_type") = "ppo_clip",
+      py::arg("rollout_is") = py::none(), py::arg("rollout_is_threshold") = 2.0,
+      py::arg("rollout_is_batch_normalize") = false, py::arg("rollout_rs") = py::none(),
+      py::arg("rollout_rs_threshold") = py::none());
+  m.def(
+      "kl_loss_grad",
+      [](const torch::Tensor& lp, const torch::Tensor& ref, const torch::Tensor& mask, const std::string& kind,
+         const std::string& agg_mode, double coef) {
+        return gp::kl_loss_grad(lp, ref, mask, kind, ca::parse_loss_agg_mode(agg_mode), ca::AggLossOptions{}, coef);
+      },
+      py::arg("log_prob"), py::arg("ref_log_prob"), py::arg("response_mask"), py::arg("kl_penalty_kind"),
+      py::arg("loss_agg_mode") = "token-mean", py::arg("coef") = 1.0);
 }
