@@ -13,9 +13,12 @@ BypassLossResult compute_policy_loss_bypass_mode(const torch::Tensor& old_log_pr
   // In bypass mode old_log_prob IS rollout_log_prob.
   const torch::Tensor& rollout_log_prob = old_log_prob;
 
+  // Packed layout (flat [T] streams + cu_seqlens in agg_opts): sequence-level rollout-correction ops run per segment.
+  std::optional<verl_rollout_corr::PackedScope> packed;
   verl_rollout_corr::RolloutCorrectionResult corr;
   {
     torch::NoGradGuard no_grad;
+    if (config.agg_opts.cu_seqlens.has_value()) packed.emplace(*config.agg_opts.cu_seqlens, log_prob.device());
     corr = verl_rollout_corr::compute_rollout_correction_and_rejection_mask(
         /*old_log_prob=*/log_prob, /*rollout_log_prob=*/rollout_log_prob, response_mask, rc.rollout_is,
         rc.rollout_is_threshold, rc.rollout_is_batch_normalize, rc.rollout_rs, rc.rollout_rs_threshold);

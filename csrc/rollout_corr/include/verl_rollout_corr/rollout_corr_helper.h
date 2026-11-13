@@ -174,6 +174,26 @@ std::unordered_map<std::string, double> compute_rollout_corr_metrics_from_logpro
                                                                                     const torch::Tensor& response_mask);
 
 // ---------------------------------------------------------------------------
+// Packed variable-length inputs. Inside a PackedScope every function in this
+// header treats its [T] tensors as one flat token stream delimited by
+// cu_seqlens [B+1] (instead of padded [B, L]); sequence-level reductions
+// (sequence IS weights, seq_* rejection options, per-sequence metrics) then run
+// per segment. Thread-local; scopes nest. Results match the padded versions on
+// equivalent inputs up to float summation order (see grpo_prod/tests/test_packed.cpp).
+// ---------------------------------------------------------------------------
+class PackedScope {
+ public:
+  PackedScope(const torch::Tensor& cu_seqlens, const torch::Device& device);
+  ~PackedScope();
+  PackedScope(const PackedScope&) = delete;
+  PackedScope& operator=(const PackedScope&) = delete;
+
+ private:
+  struct Impl;
+  Impl* impl_;
+};
+
+// ---------------------------------------------------------------------------
 // Ports of the remaining rollout_corr_helper.py entry points that Alkera's
 // bypass_mode actually calls (added on branch lberl-bypass-mode).
 // ---------------------------------------------------------------------------

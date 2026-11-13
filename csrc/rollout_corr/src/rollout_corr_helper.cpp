@@ -22,6 +22,7 @@
 #include <unordered_set>
 
 #include "verl_core_algos/core_algos.h"
+#include "verl_core_algos/seq_layout.h"
 
 namespace verl_rollout_corr {
 
@@ -86,12 +87,28 @@ const std::unordered_set<std::string>& token_level_rollout_rs_options() {
   return kOptions;
 }
 
+// Active packed layout (nullptr => padded [B, L] tensors). Set by PackedScope.
+thread_local const verl_core_algos::SeqLayout* g_layout = nullptr;
+
+// per-sequence sum over the token axis of an arbitrary tensor: [B,L] -> [B]  |  packed [T] -> [B]
+torch::Tensor seq_sum_raw(const torch::Tensor& x) { return g_layout ? g_layout->seq_sum(x) : x.sum(-1); }
+torch::Tensor seq_count(const torch::Tensor& mask) { return seq_sum_raw(mask); }
+// per-sequence value [B] -> per-token (padded: [B,1] broadcast to like; packed: repeated over each segment)
+torch::Tensor seq_expand(const torch::Tensor& per_seq, const torch::Tensor& like) {
+  return g_layout ? g_layout->expand(per_seq) : per_seq.unsqueeze(-1).expand_as(like);
+}
+torch::Tensor seq_all(const torch::Tensor& b) { return g_layout ? (seq_sum_raw((~b).to(torch::kLong)) == 0) : b.all(-1); }
+torch::Tensor seq_any(const torch::Tensor& b) { return g_layout ? (seq_sum_raw(b.to(torch::kLong)) > 0) : b.any(-1); }
+
 torch::Tensor masked_sum_dim(const torch::Tensor& values, const torch::Tensor& mask) {
-  return verl_core_algos::masked_sum(values, mask, std::vector<int64_t>{-1});
+  if (!g_layout) return verl_core_algos::masked_sum(values, mask, std::vector<int64_t>{-1});
+  torch::Tensor valid_values = torch::where(mask.to(torch::kBool), values, torch::zeros_like(values));
+  return seq_sum_raw(valid_values * mask);
 }
 
 torch::Tensor masked_mean_dim(const torch::Tensor& values, const torch::Tensor& mask) {
-  return verl_core_algos::masked_mean(values, mask, std::vector<int64_t>{-1});
+  if (!g_layout) return verl_core_algos::masked_mean(values, mask, std::vector<int64_t>{-1});
+  return masked_sum_dim(values, mask) / (seq_count(mask) + 1e-8);
 }
 
 torch::Tensor neg_inf_like(const torch::Tensor& t) {
@@ -102,7 +119,7 @@ torch::Tensor sequence_max(const torch::Tensor& values, const torch::Tensor& res
   torch::Tensor mask_bool = response_mask.to(torch::kBool);
   torch::Tensor neg_inf = neg_inf_like(values);
   torch::Tensor masked_values = values.masked_fill(~mask_bool, neg_inf);
-  torch::Tensor max_values = std::get<0>(masked_values.max(/*dim=*/-1));
+  torch::Tensor max_values = g_layout ? g_layout->seq_max(masked_values) : std::get<0>(masked_values.max(/*dim=*/-1));
   return torch::where(max_values == neg_inf, torch::zeros_like(max_values), max_values);
 }
 
@@ -303,7 +320,7 @@ std::unordered_map<std::string, double> compute_rs_metrics(
 RejectionMaskResult compute_rollout_rejection_mask(const torch::Tensor& log_ratio, const torch::Tensor& response_mask,
                                                     const std::string& rollout_rs,
                                                     const ThresholdSpec& rollout_rs_threshold) {
-  if (log_ratio.size(0) == 0) {
+  if ((g_layout ? g_layout->num_seqs() : log_ratio.size(0)) == 0) {
     return {response_mask, {}};
   }
 
@@ -334,7 +351,7 @@ RejectionMaskResult compute_rollout_rejection_mask(const torch::Tensor& log_rati
   torch::Tensor token_k3 = torch::exp(log_ratio_safe) - 1.0 - log_ratio_safe;
 
   torch::Tensor response_mask_bool = response_mask.to(torch::kBool);
-  torch::Tensor seq_valid_mask = response_mask.sum(-1) > 0;
+  torch::Tensor seq_valid_mask = seq_count(response_mask) > 0;
   // dtype=log_ratio.dtype, device kept at response_mask's device -- matches
   // Python's torch.ones_like(response_mask, dtype=log_ratio.dtype) exactly
   // (the *_like factory functions default device to the input tensor's).
@@ -398,8 +415,8 @@ RejectionMaskResult compute_rollout_rejection_mask(const torch::Tensor& log_rati
         throw std::invalid_argument("Unsupported rollout_rs option: " + option_name + ".");
       }
       per_sequence_stat = seq_stat;
-      token_keep_bool = seq_keep_bool_direct.unsqueeze(-1).expand_as(response_mask_bool);
-      per_token_stat = seq_stat.unsqueeze(-1).expand_as(response_mask);
+      token_keep_bool = seq_expand(seq_keep_bool_direct, response_mask_bool);
+      per_token_stat = seq_expand(seq_stat, response_mask);
     } else if (option_name.rfind("seq_max", 0) == 0) {
       torch::Tensor seq_stat;
       torch::Tensor seq_keep_bool_direct;
@@ -413,8 +430,8 @@ RejectionMaskResult compute_rollout_rejection_mask(const torch::Tensor& log_rati
         throw std::invalid_argument("Unsupported rollout_rs option: " + option_name + ".");
       }
       per_sequence_stat = seq_stat;
-      token_keep_bool = seq_keep_bool_direct.unsqueeze(-1).expand_as(response_mask_bool);
-      per_token_stat = seq_stat.unsqueeze(-1).expand_as(response_mask);
+      token_keep_bool = seq_expand(seq_keep_bool_direct, response_mask_bool);
+      per_token_stat = seq_expand(seq_stat, response_mask);
     } else {
       throw std::invalid_argument("Unsupported rollout_rs option: " + option_name + ".");
     }
@@ -424,7 +441,7 @@ RejectionMaskResult compute_rollout_rejection_mask(const torch::Tensor& log_rati
 
     torch::Tensor token_keep_mask = token_keep_bool.to(log_ratio.scalar_type());
     combined_mask = combined_mask * token_keep_mask;
-    torch::Tensor seq_keep_bool_tensor = (~((~token_keep_bool) & response_mask_bool)).all(-1);
+    torch::Tensor seq_keep_bool_tensor = seq_all(~((~token_keep_bool) & response_mask_bool));
 
     std::unordered_map<std::string, double> option_metrics =
         compute_rs_metrics(option_name, per_token_stat, response_mask, seq_valid_mask, level, per_sequence_stat,
@@ -450,7 +467,7 @@ RejectionMaskResult compute_rollout_rejection_mask(const torch::Tensor& log_rati
   metrics["rollout_rs_masked_fraction"] =
       verl_core_algos::masked_mean(1 - final_mask, response_mask).item<double>();
   torch::Tensor final_keep_bool = (final_mask > 0.5) & response_mask_bool;
-  torch::Tensor seq_has_masked = (~final_keep_bool & response_mask_bool).any(-1);
+  torch::Tensor seq_has_masked = seq_any(~final_keep_bool & response_mask_bool);
   metrics["rollout_rs_seq_masked_fraction"] = seq_has_masked.to(torch::kFloat).mean().item<double>();
 
   torch::Tensor modified_response_mask = (response_mask * final_mask).to(response_mask.scalar_type());
@@ -521,7 +538,7 @@ std::unordered_map<std::string, double> compute_is_metrics(const torch::Tensor& 
   if (ess_denominator == 0.0) throw std::domain_error("float division by zero");
   metrics["rollout_is_eff_sample_size"] = 1.0 / ess_denominator;
 
-  if (rollout_is_weights.dim() > 1) {
+  if (g_layout || rollout_is_weights.dim() > 1) {
     torch::Tensor seq_mean_weights = masked_mean_dim(rollout_is_weights, response_mask);
 
     metrics["rollout_is_seq_mean"] = seq_mean_weights.mean().item<double>();
@@ -563,10 +580,12 @@ IsWeightsResult compute_rollout_correction_weights(const torch::Tensor& log_rati
     torch::Tensor log_ratio_safe = torch::clamp(log_ratio, -kSafetyBound, kSafetyBound);
     raw_rollout_is_weights = torch::exp(log_ratio_safe);
   } else {
-    torch::Tensor log_ratio_sum = masked_sum_dim(log_ratio, response_mask).unsqueeze(-1);
+    torch::Tensor log_ratio_sum = masked_sum_dim(log_ratio, response_mask);
+    if (!g_layout) log_ratio_sum = log_ratio_sum.unsqueeze(-1);  // padded: (B,1)
     log_ratio_for_metrics = log_ratio_sum;
     torch::Tensor log_ratio_sum_safe = torch::clamp(log_ratio_sum, -kSafetyBound, kSafetyBound);
-    raw_rollout_is_weights = torch::exp(log_ratio_sum_safe).expand_as(log_ratio);
+    raw_rollout_is_weights = g_layout ? g_layout->expand(torch::exp(log_ratio_sum_safe))
+                                      : torch::exp(log_ratio_sum_safe).expand_as(log_ratio);
   }
 
   raw_rollout_is_weights = raw_rollout_is_weights * response_mask;
@@ -605,7 +624,7 @@ IsWeightsResult compute_rollout_correction_weights(const torch::Tensor& log_rati
         weights_mean = *distributed_weights_mean;
       } else {
         torch::Tensor seq_weights = masked_mean_dim(rollout_is_weights, response_mask);
-        torch::Tensor seq_mask = (response_mask.sum(-1) > 0).to(rollout_is_weights.scalar_type());
+        torch::Tensor seq_mask = (seq_count(response_mask) > 0).to(rollout_is_weights.scalar_type());
         weights_mean = ((seq_weights * seq_mask).sum() / seq_mask.sum().clamp_min(1e-8)).item<double>();
       }
     }
@@ -756,7 +775,7 @@ std::unordered_map<std::string, double> compute_detailed_offpolicy_metrics(
 
   torch::Tensor logprob_diff = rollout_log_prob - old_log_prob;
   torch::Tensor token_abs_diff = logprob_diff.abs().index({valid_mask}).to(torch::kFloat);
-  torch::Tensor generated_lengths = valid_mask.sum(-1).to(torch::kFloat);
+  torch::Tensor generated_lengths = seq_count(valid_mask.to(torch::kLong)).to(torch::kFloat);
   torch::Tensor seq_abs_diff = masked_mean_dim(logprob_diff.abs(), valid_mask).to(torch::kFloat);
   torch::Tensor seq_signed_diff = masked_mean_dim(logprob_diff, valid_mask).to(torch::kFloat);
 
@@ -797,6 +816,21 @@ std::unordered_map<std::string, double> compute_detailed_offpolicy_metrics(
   std::unordered_map<std::string, double> out;
   for (const auto& kv : m) out[prefix + kv.first] = kv.second;
   return out;
+}
+
+struct PackedScope::Impl {
+  verl_core_algos::SeqLayout layout;
+  const verl_core_algos::SeqLayout* prev;
+};
+
+PackedScope::PackedScope(const torch::Tensor& cu_seqlens, const torch::Device& device)
+    : impl_(new Impl{verl_core_algos::SeqLayout::from_cu(cu_seqlens, device), g_layout}) {
+  g_layout = &impl_->layout;
+}
+
+PackedScope::~PackedScope() {
+  g_layout = impl_->prev;
+  delete impl_;
 }
 
 }  // namespace verl_rollout_corr

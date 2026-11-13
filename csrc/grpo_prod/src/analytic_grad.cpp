@@ -134,6 +134,8 @@ torch::Tensor policy_loss_bypass_mode_grad(const torch::Tensor& old_log_prob, co
                                            const torch::Tensor& advantages, const torch::Tensor& response_mask,
                                            const PolicyLossConfig& config, const RolloutCorrectionConfig& rc) {
   torch::NoGradGuard ng;
+  std::optional<verl_rollout_corr::PackedScope> packed;
+  if (config.agg_opts.cu_seqlens.has_value()) packed.emplace(*config.agg_opts.cu_seqlens, log_prob.device());
   auto corr = verl_rollout_corr::compute_rollout_correction_and_rejection_mask(
       log_prob, old_log_prob, response_mask, rc.rollout_is, rc.rollout_is_threshold, rc.rollout_is_batch_normalize,
       rc.rollout_rs, rc.rollout_rs_threshold);

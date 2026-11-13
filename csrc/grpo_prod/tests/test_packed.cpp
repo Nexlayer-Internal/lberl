@@ -107,12 +107,117 @@ static void losses(const std::string& tag, const Batch& b, bool all_modes) {
   }
 }
 
+
+struct RcCfg {
+  const char* name;
+  std::optional<std::string> is, rs;
+  std::optional<rc::ThresholdSpec> is_thr, rs_thr;
+  bool bn;
+};
+
+static void cmp_metrics(const std::string& tag, const std::unordered_map<std::string, double>& pk,
+                        const std::unordered_map<std::string, double>& pd) {
+  bool keys = pk.size() == pd.size();
+  double worst = 0, worst_val = 0, worst_abs = 0;
+  std::string worst_key;
+  for (auto& kv : pd) {
+    auto it = pk.find(kv.first);
+    if (it == pk.end()) { keys = false; continue; }
+    if (std::isnan(it->second) && std::isnan(kv.second)) continue;
+    // metrics that are differences / std of near-equal float32 sums (log_ppl_diff, *_std) are cancellation-limited:
+    // accept abs error <= 2e-6 (about 20 float32 ulps of 1.0) as well as rel <= 1e-5.
+    const double ae = std::fabs(it->second - kv.second);
+    const double r = ae <= 2e-6 ? 0.0 : tu::rel(it->second, kv.second);
+    worst_abs = std::max(worst_abs, ae);
+    if (r > worst) { worst = r; worst_key = kv.first; worst_val = kv.second; }
+  }
+  char buf[200];
+  std::snprintf(buf, sizeof buf, "%zu metrics, max_abs=%.2e max_rel(excl. abs<=2e-6)=%.2e keys_match=%d", pd.size(), worst_abs, worst, (int)keys);
+  tu::report(tag, keys && worst <= 1e-5, buf);
+}
+
+static void rollout_corr(const std::string& tag, const Batch& b) {
+  torch::Tensor cu = pk::cu_from_lens(b.lens);
+  auto P = [&](const torch::Tensor& t) { return pk::pack(t, b.lens); };
+  const std::vector<RcCfg> cfgs = {
+      {"metrics-only", std::nullopt, std::nullopt, rc::ThresholdSpec(2.0), std::nullopt, false},
+      {"IS token", std::string("token"), std::nullopt, rc::ThresholdSpec(2.0), std::nullopt, false},
+      {"IS sequence", std::string("sequence"), std::nullopt, rc::ThresholdSpec(2.0), std::nullopt, false},
+      {"IS sequence icepop", std::string("sequence"), std::nullopt, rc::ThresholdSpec("0.5_5.0"), std::nullopt, false},
+      {"IS token batch-normalize", std::string("token"), std::nullopt, rc::ThresholdSpec(2.0), std::nullopt, true},
+      {"IS sequence batch-normalize", std::string("sequence"), std::nullopt, rc::ThresholdSpec(2.0), std::nullopt, true},
+      {"RS token_k1", std::nullopt, std::string("token_k1"), rc::ThresholdSpec(2.0), rc::ThresholdSpec("0.9_1.1"), false},
+      {"RS token_k3", std::nullopt, std::string("token_k3"), rc::ThresholdSpec(2.0), rc::ThresholdSpec(0.01), false},
+      {"RS seq_sum_k1", std::nullopt, std::string("seq_sum_k1"), rc::ThresholdSpec(2.0), rc::ThresholdSpec("0.7_1.4"), false},
+      {"RS seq_mean_k2+token_k3", std::nullopt, std::string("seq_mean_k2,token_k3"), rc::ThresholdSpec(2.0), rc::ThresholdSpec("0.001,0.05"), false},
+      {"RS seq_max_k2", std::nullopt, std::string("seq_max_k2"), rc::ThresholdSpec(2.0), rc::ThresholdSpec(0.002), false},
+      {"IS token + RS seq_sum_k3", std::string("token"), std::string("seq_sum_k3"), rc::ThresholdSpec(1.5), rc::ThresholdSpec(0.05), false},
+  };
+  // current policy = b.lp ("old_log_prob" arg), rollout = b.old_lp
+  for (const auto& c : cfgs) {
+    rc::RolloutCorrectionResult pad, pkd;
+    pad = rc::compute_rollout_correction_and_rejection_mask(b.lp, b.old_lp, b.mask, c.is, c.is_thr, c.bn, c.rs, c.rs_thr);
+    {
+      rc::PackedScope scope(cu, b.lp.device());
+      pkd = rc::compute_rollout_correction_and_rejection_mask(P(b.lp), P(b.old_lp), P(b.mask), c.is, c.is_thr, c.bn, c.rs, c.rs_thr);
+    }
+    std::string t = tag + " rollout_corr[" + c.name + "]";
+    tu::report(t + " mask identical", torch::equal(pkd.modified_response_mask, P(pad.modified_response_mask)));
+    if (pad.rollout_is_weights.has_value()) {
+      cmp(t + " IS weights", *pkd.rollout_is_weights, P(*pad.rollout_is_weights));
+    } else {
+      tu::report(t + " no IS weights in both", !pkd.rollout_is_weights.has_value());
+    }
+    cmp_metrics(t + " metrics", pkd.metrics, pad.metrics);
+  }
+  // compact + detailed metrics
+  {
+    auto pad_c = rc::compute_compact_offpolicy_metrics(b.lp, b.old_lp, b.mask);
+    auto pad_d = rc::compute_detailed_offpolicy_metrics(b.lp, b.old_lp, b.mask);
+    std::unordered_map<std::string, double> pk_c, pk_d;
+    {
+      rc::PackedScope scope(cu, b.lp.device());
+      pk_c = rc::compute_compact_offpolicy_metrics(P(b.lp), P(b.old_lp), P(b.mask));
+      pk_d = rc::compute_detailed_offpolicy_metrics(P(b.lp), P(b.old_lp), P(b.mask));
+    }
+    cmp_metrics(tag + " compact_offpolicy_metrics", pk_c, pad_c);
+    cmp_metrics(tag + " detailed_offpolicy_metrics", pk_d, pad_d);
+  }
+  // bypass_mode loss + analytic grad, packed vs padded
+  for (const char* lt : {"ppo_clip", "reinforce"}) {
+    for (const char* agg : {"seq-mean-token-mean", "token-mean", "seq-mean-token-sum-norm"}) {
+      RolloutCorrectionConfig rcfg;
+      rcfg.bypass_mode = true; rcfg.loss_type = lt;
+      rcfg.rollout_is = std::string(std::strcmp(lt, "reinforce") == 0 ? "sequence" : "token");
+      rcfg.rollout_rs = std::string("seq_mean_k3");
+      rcfg.rollout_rs_threshold = rc::ThresholdSpec(0.05);
+      ca::PolicyLossConfig cfg;
+      cfg.clip_ratio = 0.2; cfg.clip_ratio_low = 0.2; cfg.clip_ratio_high = 0.28; cfg.loss_agg_mode = ca::parse_loss_agg_mode(agg);
+      cfg.agg_opts.loss_scale_factor = static_cast<double>(b.L);
+      ca::PolicyLossConfig pcfg = cfg; pcfg.agg_opts.cu_seqlens = cu;
+      torch::Tensor l1 = b.lp.clone().set_requires_grad(true), l2 = P(b.lp).clone().set_requires_grad(true);
+      auto r1 = compute_policy_loss_bypass_mode(b.old_lp, l1, b.adv, b.mask, cfg, rcfg);
+      auto r2 = compute_policy_loss_bypass_mode(P(b.old_lp), l2, P(b.adv), P(b.mask), pcfg, rcfg);
+      r1.pg_loss.backward(); r2.pg_loss.backward();
+      std::string t = tag + " bypass(" + lt + ") " + agg;
+      cmps(t + " loss", r2.pg_loss.item<double>(), r1.pg_loss.item<double>());
+      cmp_metrics(t + " metrics", r2.metrics, r1.metrics);
+      cmp(t + " autograd grad", l2.grad(), P(l1.grad() * pk::unpack(torch::ones_like(P(b.lp)), b.lens, b.L)));
+      cmp(t + " analytic grad", policy_loss_bypass_mode_grad(P(b.old_lp), P(b.lp), P(b.adv), P(b.mask), pcfg, rcfg),
+          P(policy_loss_bypass_mode_grad(b.old_lp, b.lp, b.adv, b.mask, cfg, rcfg)));
+    }
+  }
+}
+
 int main(int, char**) {
   torch::manual_seed(11);
   losses("[loss] b=8 L=64 zero-rows+interior-zeros", make_batch(8, 64, true, true), true);
   losses("[loss] b=32 L=300 plain", make_batch(32, 300, false, false), true);
   losses("[loss] b=256 L=2048 zero-rows+interior-zeros", make_batch(256, 2048, true, true), true);
   losses("[loss] b=256 L=49152 zero-rows+interior-zeros", make_batch(256, 49152, true, true), false);
+  rollout_corr("[rollout] b=8 L=64 zero-rows+interior-zeros", make_batch(8, 64, true, true));
+  rollout_corr("[rollout] b=32 L=300 plain", make_batch(32, 300, false, false));
+  rollout_corr("[rollout] b=256 L=2048 zero-rows+interior-zeros", make_batch(256, 2048, true, true));
   std::printf("\n%d passed, %d failed\n", tu::g_pass, tu::g_fail);
   return tu::g_fail ? 1 : 0;
 }

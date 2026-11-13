@@ -49,9 +49,11 @@ struct SeqLayout {
     TORCH_CHECK(v.dim() == 1 && v.size(0) == total(), "packed stream length ", v.size(0), " != cu_seqlens[-1]=", total());
     std::vector<torch::Tensor> parts;
     parts.reserve(num_seqs());
+    // torch.sum promotes bool/int to int64; keep that for empty segments too
+    const auto sum_dtype = (v.is_floating_point() || v.is_complex()) ? v.scalar_type() : torch::kLong;
     for (int64_t i = 0; i < num_seqs(); ++i) {
       const int64_t n = offsets[i + 1] - offsets[i];
-      parts.push_back(n == 0 ? torch::zeros({}, v.options()) : v.narrow(0, offsets[i], n).sum());
+      parts.push_back(n == 0 ? torch::zeros({}, v.options().dtype(sum_dtype)) : v.narrow(0, offsets[i], n).sum());
     }
     return torch::stack(parts);
   }
