@@ -107,6 +107,11 @@ LossAggMode parse_loss_agg_mode(const std::string& name) {
 
 torch::Tensor agg_loss(const torch::Tensor& loss_mat, const torch::Tensor& loss_mask, LossAggMode loss_agg_mode,
                         const AggLossOptions& opts) {
+  // Per-sequence sum over the token axis: dim -1 for padded [B, L], per-segment for packed [T] + cu_seqlens.
+  std::optional<SeqLayout> layout;
+  if (opts.cu_seqlens.has_value()) layout = SeqLayout::from_cu(*opts.cu_seqlens, loss_mat.device());
+  auto row_sum = [&](const torch::Tensor& x) { return layout ? layout->seq_sum(x) : x.sum(-1); };
+
   switch (loss_agg_mode) {
     case LossAggMode::kTokenMean: {
       double batch_num_tokens;
@@ -120,8 +125,8 @@ torch::Tensor agg_loss(const torch::Tensor& loss_mat, const torch::Tensor& loss_
     }
     case LossAggMode::kSeqMeanTokenSum:
     case LossAggMode::kSeqMeanTokenSumNorm: {
-      torch::Tensor seq_losses = (loss_mat * loss_mask).sum(-1);
-      torch::Tensor seq_mask = (loss_mask.sum(-1) > 0).to(loss_mat.scalar_type());
+      torch::Tensor seq_losses = row_sum(loss_mat * loss_mask);
+      torch::Tensor seq_mask = (row_sum(loss_mask) > 0).to(loss_mat.scalar_type());
       double global_batch_size;
       if (opts.global_batch_size.has_value()) {
         global_batch_size = *opts.global_batch_size;
@@ -131,6 +136,8 @@ torch::Tensor agg_loss(const torch::Tensor& loss_mat, const torch::Tensor& loss_
       }
       torch::Tensor loss = masked_sum(seq_losses, seq_mask) / global_batch_size * static_cast<double>(opts.dp_size);
       if (loss_agg_mode == LossAggMode::kSeqMeanTokenSumNorm) {
+        TORCH_CHECK(!layout || opts.loss_scale_factor.has_value(),
+                    "packed layout has no padded width: seq-mean-token-sum-norm requires loss_scale_factor");
         double loss_scale_factor =
             opts.loss_scale_factor.has_value() ? *opts.loss_scale_factor : static_cast<double>(loss_mask.size(-1));
         loss = loss / loss_scale_factor;
@@ -138,8 +145,8 @@ torch::Tensor agg_loss(const torch::Tensor& loss_mat, const torch::Tensor& loss_
       return loss;
     }
     case LossAggMode::kSeqMeanTokenMean: {
-      torch::Tensor seq_token_count = loss_mask.sum(-1);
-      torch::Tensor seq_losses = (loss_mat * loss_mask).sum(-1) / (seq_token_count + 1e-8);
+      torch::Tensor seq_token_count = row_sum(loss_mask);
+      torch::Tensor seq_losses = row_sum(loss_mat * loss_mask) / (seq_token_count + 1e-8);
       torch::Tensor seq_mask = (seq_token_count > 0).to(loss_mat.scalar_type());
       double global_batch_size;
       if (opts.global_batch_size.has_value()) {

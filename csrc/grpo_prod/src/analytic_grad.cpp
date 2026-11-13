@@ -14,6 +14,11 @@ torch::Tensor agg_loss_grad_coeff(const torch::Tensor& loss_mask, LossAggMode mo
                                   torch::ScalarType dtype) {
   torch::NoGradGuard ng;
   torch::Tensor mask = loss_mask.to(dtype);
+  std::optional<verl_core_algos::SeqLayout> layout;
+  if (opts.cu_seqlens.has_value()) layout = verl_core_algos::SeqLayout::from_cu(*opts.cu_seqlens, loss_mask.device());
+  auto row_sum = [&](const torch::Tensor& x) { return layout ? layout->seq_sum(x) : x.sum(-1); };
+  // per-sequence coefficient -> per-token coefficient
+  auto expand = [&](const torch::Tensor& per_seq) { return layout ? layout->expand(per_seq) : per_seq.unsqueeze(-1); };
   const double dp = static_cast<double>(opts.dp_size);
   switch (mode) {
     case LossAggMode::kTokenMean: {
@@ -30,7 +35,7 @@ torch::Tensor agg_loss_grad_coeff(const torch::Tensor& loss_mask, LossAggMode mo
     }
     case LossAggMode::kSeqMeanTokenSum:
     case LossAggMode::kSeqMeanTokenSumNorm: {
-      torch::Tensor seq_mask = (loss_mask.sum(-1) > 0).to(dtype);
+      torch::Tensor seq_mask = (row_sum(loss_mask) > 0).to(dtype);
       double gbs;
       if (opts.global_batch_size.has_value()) {
         gbs = *opts.global_batch_size;
@@ -39,8 +44,10 @@ torch::Tensor agg_loss_grad_coeff(const torch::Tensor& loss_mask, LossAggMode mo
         gbs = seq_mask.sum().item<double>();
       }
       torch::Tensor per_seq = torch::where(seq_mask != 0, seq_mask / gbs * dp, torch::zeros_like(seq_mask));
-      torch::Tensor c = mask * per_seq.unsqueeze(-1);
+      torch::Tensor c = mask * expand(per_seq);
       if (mode == LossAggMode::kSeqMeanTokenSumNorm) {
+        TORCH_CHECK(!layout || opts.loss_scale_factor.has_value(),
+                    "packed layout has no padded width: seq-mean-token-sum-norm requires loss_scale_factor");
         double lsf = opts.loss_scale_factor.has_value() ? *opts.loss_scale_factor
                                                         : static_cast<double>(loss_mask.size(-1));
         c = c / lsf;
@@ -48,7 +55,7 @@ torch::Tensor agg_loss_grad_coeff(const torch::Tensor& loss_mask, LossAggMode mo
       return c;
     }
     case LossAggMode::kSeqMeanTokenMean: {
-      torch::Tensor cnt = loss_mask.sum(-1);
+      torch::Tensor cnt = row_sum(loss_mask);
       torch::Tensor seq_mask = (cnt > 0).to(dtype);
       double gbs;
       if (opts.global_batch_size.has_value()) {
@@ -60,7 +67,7 @@ torch::Tensor agg_loss_grad_coeff(const torch::Tensor& loss_mask, LossAggMode mo
       // loss_b = (sum_t v*m)/(cnt+1e-8); total = masked_sum(loss_b, seq_mask)/gbs*dp
       torch::Tensor per_seq = torch::where(seq_mask != 0, seq_mask / gbs * dp / (cnt.to(dtype) + 1e-8),
                                            torch::zeros_like(seq_mask));
-      return mask * per_seq.unsqueeze(-1);
+      return mask * expand(per_seq);
     }
   }
   throw std::invalid_argument("Unhandled LossAggMode");

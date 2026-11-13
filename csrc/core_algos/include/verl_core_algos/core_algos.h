@@ -48,6 +48,8 @@
 
 #include <torch/torch.h>
 
+#include "verl_core_algos/seq_layout.h"
+
 namespace verl_core_algos {
 
 // ---------------------------------------------------------------------------
@@ -104,6 +106,9 @@ struct AggLossOptions {
   std::optional<double> batch_num_tokens = std::nullopt;
   std::optional<double> global_batch_size = std::nullopt;
   std::optional<double> loss_scale_factor = std::nullopt;
+  // Packed layout: loss_mat/loss_mask are flat [T] token streams and cu_seqlens [B+1] delimits the sequences.
+  // (No padded width exists in this layout, so "seq-mean-token-sum-norm" REQUIRES loss_scale_factor.)
+  std::optional<torch::Tensor> cu_seqlens = std::nullopt;
 };
 
 torch::Tensor agg_loss(const torch::Tensor& loss_mat, const torch::Tensor& loss_mask,
