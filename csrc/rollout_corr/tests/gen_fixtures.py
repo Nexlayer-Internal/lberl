@@ -40,10 +40,26 @@ from pathlib import Path
 import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(REPO_ROOT))
+# LBERL_REF_SRC=/path/to/alkera/src: take the rollout_corr_helper reference from
+# Alkera's production fork (the target of the bypass-mode port) instead of this
+# checkout's own verl. score_centering.py does not exist in Alkera's fork, so it
+# is still loaded from this checkout's file (it only needs verl.* imports).
+_REF = __import__("os").environ.get("LBERL_REF_SRC")
+sys.path.insert(0, _REF or str(REPO_ROOT))
 
 import verl.trainer.ppo.rollout_corr_helper as rc  # noqa: E402
-import verl.trainer.ppo.score_centering as sc  # noqa: E402
+
+if _REF:
+    import importlib.util
+
+    _spec = importlib.util.spec_from_file_location(
+        "verl.trainer.ppo.score_centering", REPO_ROOT / "verl/trainer/ppo/score_centering.py"
+    )
+    sc = importlib.util.module_from_spec(_spec)
+    sys.modules[_spec.name] = sc
+    _spec.loader.exec_module(sc)
+else:
+    import verl.trainer.ppo.score_centering as sc  # noqa: E402
 
 OUT_DIR = Path(__file__).resolve().parent / "fixtures"
 OUT_DIR.mkdir(exist_ok=True)

@@ -9,14 +9,14 @@ TENSOR ref_modified_response_mask 2 8 32 256
 NMETRICS 16
 METRIC rollout_rs_seq_mean_k3_mean 0.061694514006376266
 METRIC rollout_rs_seq_mean_k3_max 0.07570540904998779
-METRIC rollout_rs_seq_mean_k3_min 0.040077101439237595
+METRIC rollout_rs_seq_mean_k3_min 0.04007710888981819
 METRIC rollout_rs_seq_mean_k3_fraction_high 0.0
 METRIC rollout_rs_seq_mean_k3_fraction_low 0.0
 METRIC rollout_rs_seq_mean_k3_std 0.012924140319228172
-METRIC rollout_rs_seq_mean_k3_seq_mean 0.06299027055501938
+METRIC rollout_rs_seq_mean_k3_seq_mean 0.06299026310443878
 METRIC rollout_rs_seq_mean_k3_seq_std 0.01414548046886921
 METRIC rollout_rs_seq_mean_k3_seq_max 0.07570540904998779
-METRIC rollout_rs_seq_mean_k3_seq_min 0.040077101439237595
+METRIC rollout_rs_seq_mean_k3_seq_min 0.04007710888981819
 METRIC rollout_rs_seq_mean_k3_seq_max_deviation 0.07570540904998779
 METRIC rollout_rs_seq_mean_k3_seq_fraction_high 0.0
 METRIC rollout_rs_seq_mean_k3_masked_fraction 0.0

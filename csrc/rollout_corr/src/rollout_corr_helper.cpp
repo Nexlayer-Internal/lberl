@@ -196,10 +196,7 @@ std::unordered_map<std::string, RsThreshold> parse_rollout_rs_thresholds(
       if (lower <= 0 || upper <= 0) {
         throw std::invalid_argument("Thresholds for option '" + option + "' must be positive, got " + spec + ".");
       }
-      if (lower > upper) {
-        throw std::invalid_argument("Thresholds for option '" + option + "' must be lower <= upper, got " + spec +
-                                     ".");
-      }
+      // NOTE: Alkera's fork has no `lower > upper` check for RS k1 thresholds.
       thresholds[option] = {lower, upper};
     } else {
       if (spec.find('_') != std::string::npos) {
@@ -532,11 +529,11 @@ std::unordered_map<std::string, double> compute_is_metrics(const torch::Tensor& 
     torch::Tensor seq_deviation = (seq_mean_weights - 1.0).abs();
     metrics["rollout_is_seq_max_deviation"] = seq_deviation.max().item<double>();
 
-    torch::Tensor raw_seq_mean_weights = masked_mean_dim(raw_rollout_is_weights, response_mask);
+    // Alkera's fork compares the (clamped/zeroed) applied weights, not the raw ones.
     metrics["rollout_is_seq_fraction_high"] =
-        (raw_seq_mean_weights > rollout_is_threshold).to(torch::kFloat).mean().item<double>();
+        (seq_mean_weights > rollout_is_threshold).to(torch::kFloat).mean().item<double>();
     metrics["rollout_is_seq_fraction_low"] =
-        (raw_seq_mean_weights < threshold_lower).to(torch::kFloat).mean().item<double>();
+        (seq_mean_weights < threshold_lower).to(torch::kFloat).mean().item<double>();
   }
 
   return metrics;
@@ -584,6 +581,10 @@ IsWeightsResult compute_rollout_correction_weights(const torch::Tensor& log_rati
 
   if (use_icepop) {
     torch::Tensor oob_mask = (raw_rollout_is_weights < *lower) | (raw_rollout_is_weights > upper);
+    torch::Tensor valid_token_mask = response_mask.to(torch::kBool);
+    metrics["rollout_is_valid_token_count"] = static_cast<double>(valid_token_mask.sum().item<int64_t>());
+    metrics["rollout_is_oob_token_count"] =
+        static_cast<double>((oob_mask & valid_token_mask).sum().item<int64_t>());
     metrics["rollout_is_oob_ratio"] =
         verl_core_algos::masked_mean(oob_mask.to(torch::kFloat), response_mask).item<double>();
   }
@@ -679,6 +680,120 @@ std::unordered_map<std::string, double> compute_rollout_corr_metrics_from_logpro
     metrics_with_prefix["rollout_corr/" + kv.first] = kv.second;
   }
   return metrics_with_prefix;
+}
+
+// ---------------------------------------------------------------------------
+// Remaining rollout_corr_helper.py entry points (branch lberl-bypass-mode).
+// ---------------------------------------------------------------------------
+
+RolloutCorrectionResult compute_rollout_correction_and_rejection_mask(
+    const torch::Tensor& old_log_prob, const torch::Tensor& rollout_log_prob, const torch::Tensor& response_mask,
+    const std::optional<std::string>& rollout_is, const std::optional<ThresholdSpec>& rollout_is_threshold,
+    bool rollout_is_batch_normalize, const std::optional<std::string>& rollout_rs,
+    const std::optional<ThresholdSpec>& rollout_rs_threshold) {
+  if (!response_mask.any().item<bool>()) {
+    throw std::invalid_argument("response_mask must contain at least one valid token (1).");
+  }
+  if (old_log_prob.sizes() != rollout_log_prob.sizes()) {
+    throw std::invalid_argument("old_log_prob shape does not match rollout_log_prob shape.");
+  }
+  if (old_log_prob.sizes() != response_mask.sizes()) {
+    throw std::invalid_argument("log_prob shape does not match response_mask shape.");
+  }
+
+  torch::Tensor log_ratio = old_log_prob - rollout_log_prob;
+  std::unordered_map<std::string, double> metrics;
+
+  RolloutCorrectionResult out;
+  if (rollout_is.has_value() && rollout_is_threshold.has_value()) {
+    IsWeightsResult w = compute_rollout_correction_weights(log_ratio, response_mask, *rollout_is,
+                                                           *rollout_is_threshold, rollout_is_batch_normalize);
+    out.rollout_is_weights = w.rollout_is_weights;
+    for (const auto& kv : w.metrics) metrics[kv.first] = kv.second;
+  }
+
+  out.modified_response_mask = response_mask.clone();
+  if (rollout_rs.has_value()) {
+    if (!rollout_rs_threshold.has_value()) {
+      throw std::invalid_argument(
+          "rollout_rs_threshold must be explicitly provided when rollout_rs is enabled. "
+          "Set rollout_rs_threshold to the desired threshold value.");
+    }
+    RejectionMaskResult r = compute_rollout_rejection_mask(log_ratio, response_mask, *rollout_rs, *rollout_rs_threshold);
+    out.modified_response_mask = r.modified_response_mask;
+    for (const auto& kv : r.metrics) metrics[kv.first] = kv.second;
+  }
+
+  for (const auto& kv : compute_offpolicy_metrics(old_log_prob, rollout_log_prob, response_mask)) {
+    metrics[kv.first] = kv.second;
+  }
+
+  for (const auto& kv : metrics) out.metrics["rollout_corr/" + kv.first] = kv.second;
+  return out;
+}
+
+std::unordered_map<std::string, double> compute_compact_offpolicy_metrics(const torch::Tensor& old_log_prob,
+                                                                            const torch::Tensor& rollout_log_prob,
+                                                                            const torch::Tensor& response_mask,
+                                                                            const std::string& prefix) {
+  auto metrics = compute_offpolicy_metrics(old_log_prob, rollout_log_prob, response_mask);
+  std::unordered_map<std::string, double> out;
+  for (const char* key : {"kl", "log_ppl_abs_diff", "chi2_seq"}) {
+    auto it = metrics.find(key);
+    if (it != metrics.end()) out[prefix + key] = it->second;
+  }
+  return out;
+}
+
+std::unordered_map<std::string, double> compute_detailed_offpolicy_metrics(
+    const torch::Tensor& old_log_prob, const torch::Tensor& rollout_log_prob, const torch::Tensor& response_mask,
+    const std::optional<torch::Tensor>& total_response_lengths, const std::string& prefix) {
+  torch::Tensor valid_mask = response_mask.to(torch::kBool);
+  TORCH_CHECK(valid_mask.any().item<bool>(), "Expected at least one valid token in response_mask");
+
+  torch::Tensor logprob_diff = rollout_log_prob - old_log_prob;
+  torch::Tensor token_abs_diff = logprob_diff.abs().index({valid_mask}).to(torch::kFloat);
+  torch::Tensor generated_lengths = valid_mask.sum(-1).to(torch::kFloat);
+  torch::Tensor seq_abs_diff = masked_mean_dim(logprob_diff.abs(), valid_mask).to(torch::kFloat);
+  torch::Tensor seq_signed_diff = masked_mean_dim(logprob_diff, valid_mask).to(torch::kFloat);
+
+  auto quantile = [](const torch::Tensor& v, double q) { return torch::quantile(v, q).detach().item<double>(); };
+  auto correlation = [](torch::Tensor left, torch::Tensor right) -> double {
+    left = left.to(torch::kFloat).reshape({-1});
+    right = right.to(left.device(), torch::kFloat).reshape({-1});
+    if (left.numel() < 2 || right.numel() != left.numel()) return 0.0;
+    left = left - left.mean();
+    right = right - right.mean();
+    torch::Tensor denominator = torch::linalg_vector_norm(left) * torch::linalg_vector_norm(right);
+    if (denominator.detach().item<double>() <= static_cast<double>(std::numeric_limits<float>::epsilon())) return 0.0;
+    return (torch::dot(left, right) / denominator).detach().item<double>();
+  };
+
+  std::unordered_map<std::string, double> m;
+  m["token_logprob_abs_mean"] = token_abs_diff.mean().item<double>();
+  m["token_logprob_abs_p90"] = quantile(token_abs_diff, 0.90);
+  m["token_logprob_abs_p99"] = quantile(token_abs_diff, 0.99);
+  m["token_logprob_abs_max"] = token_abs_diff.max().item<double>();
+  m["token_logprob_abs_gt_0.01"] = (token_abs_diff > 0.01).to(torch::kFloat).mean().item<double>();
+  m["token_logprob_abs_gt_0.1"] = (token_abs_diff > 0.1).to(torch::kFloat).mean().item<double>();
+  m["seq_token_abs_mean"] = seq_abs_diff.mean().item<double>();
+  m["seq_token_abs_p50"] = quantile(seq_abs_diff, 0.50);
+  m["seq_token_abs_p90"] = quantile(seq_abs_diff, 0.90);
+  m["seq_token_abs_p99"] = quantile(seq_abs_diff, 0.99);
+  m["seq_token_abs_max"] = seq_abs_diff.max().item<double>();
+  m["seq_signed_std"] = torch::std(seq_signed_diff, /*unbiased=*/false).item<double>();
+  m["corr_abs_generated_tokens"] = correlation(seq_abs_diff, generated_lengths);
+
+  if (total_response_lengths.has_value()) {
+    torch::Tensor total = total_response_lengths->to(seq_abs_diff.device(), torch::kFloat);
+    torch::Tensor observation_lengths = (total - generated_lengths).clamp_min(0);
+    m["corr_abs_response_tokens"] = correlation(seq_abs_diff, total);
+    m["corr_abs_observation_tokens"] = correlation(seq_abs_diff, observation_lengths);
+  }
+
+  std::unordered_map<std::string, double> out;
+  for (const auto& kv : m) out[prefix + kv.first] = kv.second;
+  return out;
 }
 
 }  // namespace verl_rollout_corr

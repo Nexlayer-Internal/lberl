@@ -26,11 +26,11 @@ METRIC rollout_rs_token_k3_max 0.2211853265762329
 METRIC rollout_rs_token_k3_min 2.8731301426887512e-06
 METRIC rollout_rs_token_k3_fraction_high 0.0
 METRIC rollout_rs_token_k3_fraction_low 0.0
-METRIC rollout_rs_token_k3_std 0.057683784514665604
-METRIC rollout_rs_token_k3_seq_mean 0.06299027055501938
+METRIC rollout_rs_token_k3_std 0.057683780789375305
+METRIC rollout_rs_token_k3_seq_mean 0.06299026310443878
 METRIC rollout_rs_token_k3_seq_std 0.01414548046886921
 METRIC rollout_rs_token_k3_seq_max 0.07570540904998779
-METRIC rollout_rs_token_k3_seq_min 0.040077101439237595
+METRIC rollout_rs_token_k3_seq_min 0.04007710888981819
 METRIC rollout_rs_token_k3_seq_max_deviation 0.07570540904998779
 METRIC rollout_rs_token_k3_seq_fraction_high 0.0
 METRIC rollout_rs_token_k3_masked_fraction 0.0

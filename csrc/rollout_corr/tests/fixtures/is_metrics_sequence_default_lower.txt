@@ -22,5 +22,5 @@ METRIC rollout_is_seq_std 0.41356080770492554
 METRIC rollout_is_seq_max 2.0
 METRIC rollout_is_seq_min 0.9054174423217773
 METRIC rollout_is_seq_max_deviation 1.0
-METRIC rollout_is_seq_fraction_high 0.3333333432674408
+METRIC rollout_is_seq_fraction_high 0.0
 METRIC rollout_is_seq_fraction_low 0.0

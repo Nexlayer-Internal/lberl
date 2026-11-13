@@ -173,4 +173,37 @@ std::unordered_map<std::string, double> compute_rollout_corr_metrics_from_logpro
                                                                                     const torch::Tensor& rollout_log_prob,
                                                                                     const torch::Tensor& response_mask);
 
+// ---------------------------------------------------------------------------
+// Ports of the remaining rollout_corr_helper.py entry points that Alkera's
+// bypass_mode actually calls (added on branch lberl-bypass-mode).
+// ---------------------------------------------------------------------------
+
+struct RolloutCorrectionResult {
+  // Python returns Optional[DataProto] holding key "rollout_is_weights"; here
+  // the tensor itself (nullopt when IS is disabled).
+  std::optional<torch::Tensor> rollout_is_weights;
+  torch::Tensor modified_response_mask;
+  // All keys carry the "rollout_corr/" prefix, as in Python.
+  std::unordered_map<std::string, double> metrics;
+};
+
+// compute_rollout_correction_and_rejection_mask (rollout_corr_helper.py L784).
+RolloutCorrectionResult compute_rollout_correction_and_rejection_mask(
+    const torch::Tensor& old_log_prob, const torch::Tensor& rollout_log_prob, const torch::Tensor& response_mask,
+    const std::optional<std::string>& rollout_is = std::nullopt,
+    const std::optional<ThresholdSpec>& rollout_is_threshold = ThresholdSpec(2.0),
+    bool rollout_is_batch_normalize = false, const std::optional<std::string>& rollout_rs = std::nullopt,
+    const std::optional<ThresholdSpec>& rollout_rs_threshold = std::nullopt);
+
+// compute_compact_offpolicy_metrics: {kl, log_ppl_abs_diff, chi2_seq} with `prefix`.
+std::unordered_map<std::string, double> compute_compact_offpolicy_metrics(
+    const torch::Tensor& old_log_prob, const torch::Tensor& rollout_log_prob, const torch::Tensor& response_mask,
+    const std::string& prefix = "rollout_corr/");
+
+// compute_detailed_offpolicy_metrics (quantiles / correlations of logprob diffs).
+std::unordered_map<std::string, double> compute_detailed_offpolicy_metrics(
+    const torch::Tensor& old_log_prob, const torch::Tensor& rollout_log_prob, const torch::Tensor& response_mask,
+    const std::optional<torch::Tensor>& total_response_lengths = std::nullopt,
+    const std::string& prefix = "rollout_corr/");
+
 }  // namespace verl_rollout_corr
